@@ -1,0 +1,6 @@
+langgraph
+mcp
+langchain-google-genai
+langchain-ollama
+streamlit
+python-dotenv
