@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -12,11 +12,12 @@ from langgraph.types import Command, interrupt
 import mcp_server
 from llm_router import get_cloud_llm, get_local_llm
 
-FORMAT_JSON = '[{"title": "...", "effort_days": 2, "priority": "haute|moyenne|basse"}]'
+FORMAT_JSON = '[{"title": "...", "effort_days": 2, "priority": "haute|moyenne|basse", "assignee": "..."}]'
+SANS_ROLE = "À assigner"
 TACHES_DEFAUT = [
-    {"title": "Cadrage du projet", "effort_days": 2, "priority": "haute"},
-    {"title": "Réalisation", "effort_days": 5, "priority": "haute"},
-    {"title": "Tests et livraison", "effort_days": 2, "priority": "moyenne"},
+    {"title": "Cadrage du projet", "effort_days": 2, "priority": "haute", "assignee": SANS_ROLE},
+    {"title": "Réalisation", "effort_days": 5, "priority": "haute", "assignee": SANS_ROLE},
+    {"title": "Tests et livraison", "effort_days": 2, "priority": "moyenne", "assignee": SANS_ROLE},
 ]
 
 
@@ -25,17 +26,23 @@ class ProjectState(TypedDict):
     project_name: str
     brief: str
     start_date: str
+    end_date: str  # deadline
+    team: list[str]
     is_confidential: bool
     note_filename: str
     plan: str
     tasks: list[dict]
     timeline: list[dict]
+    late_days: int
     human_feedback: str
     approved: bool
     mode_used: str
     trace: list[str]
     json_path: str
     report_path: str
+    ics_path: str
+    csv_path: str
+    email_path: str
 
 
 def extract_text(content: str | list) -> str:
@@ -45,7 +52,15 @@ def extract_text(content: str | list) -> str:
     return "".join(b if isinstance(b, str) else b.get("text", "") for b in content)
 
 
-def _parse_tasks(text: str) -> list[dict]:
+def _choisir_role(valeur: object, team: list[str]) -> str:
+    """Ramène la réponse du LLM à un rôle de l'équipe, sinon laisse l'humain décider."""
+    for role in sorted(team, key=len, reverse=True):  # le nom le plus précis d'abord
+        if role.lower() in str(valeur).lower():
+            return role
+    return SANS_ROLE
+
+
+def _parse_tasks(text: str, team: list[str]) -> list[dict]:
     """Extrait le tableau JSON de tâches, ou retourne les tâches par défaut."""
     debut = re.search(r"\[\s*\{", text)
     try:
@@ -54,10 +69,25 @@ def _parse_tasks(text: str) -> list[dict]:
         for t in brutes:
             jours = re.search(r"\d+", str(t.get("effort_days", 1)))
             effort = max(1, int(jours.group())) if jours else 1
-            taches.append({"title": str(t["title"]), "effort_days": effort, "priority": str(t.get("priority", "moyenne"))})
+            taches.append({
+                "title": str(t["title"]), "effort_days": effort, "priority": str(t.get("priority", "moyenne")),
+                "assignee": _choisir_role(t.get("assignee"), team),
+            })
         return taches
     except (AttributeError, KeyError, ValueError):  # JSON absent ou malformé
         return [dict(t) for t in TACHES_DEFAUT]
+
+
+def _contraintes(state: ProjectState) -> str:
+    """Équipe et délai à rappeler dans chaque prompt."""
+    texte = ""
+    if state.get("team"):
+        texte += f"\nÉquipe : {', '.join(state['team'])}. Chaque assignee est exactement un de ces rôles."
+    if state.get("end_date"):
+        jours = (date.fromisoformat(state["end_date"]) - date.fromisoformat(state["start_date"])).days + 1
+        texte += (f"\nDélai : du {state['start_date']} au {state['end_date']}. Les tâches s'enchaînent une par une : "
+                  f"la somme des effort_days ne doit pas dépasser {jours}.")
+    return texte
 
 
 def _retour_humain(state: ProjectState) -> str:
@@ -88,13 +118,13 @@ def orchestrator(state: ProjectState) -> dict:
 def confidential_agent(state: ProjectState) -> dict:
     """Branche privée : plan et tâches en un seul appel au LLM local."""
     prompt = (
-        f"Tu es chef de projet. Réponds en français.\nBrief : {state['brief']}{_retour_humain(state)}\n\n"
+        f"Tu es chef de projet. Réponds en français.\nBrief : {state['brief']}{_contraintes(state)}{_retour_humain(state)}\n\n"
         "Écris d'abord un plan de 3 à 5 puces courtes, puis une ligne ###JSON###, "
         f"puis uniquement un tableau JSON valide de 3 à 5 tâches au format : {FORMAT_JSON}"
     )
     texte = extract_text(get_local_llm().invoke(prompt).content)
     plan = re.split(r"#+\s*JSON|```|\[\s*\{", texte)[0].strip()
-    tasks = _parse_tasks(texte)
+    tasks = _parse_tasks(texte, state.get("team", []))
     return {"plan": plan or "Plan non fourni par le modèle.", "tasks": tasks,
             "trace": _trace(state, "confidential_agent (Mistral local)", tasks)}
 
@@ -104,7 +134,7 @@ def planner(state: ProjectState) -> dict:
     prompt = (
         "Tu es chef de projet. Rédige en français un plan concis en Markdown "
         "(sections : Objectifs, Phases, Risques), sans introduction.\n"
-        f"Brief : {state['brief']}{_retour_humain(state)}"
+        f"Brief : {state['brief']}{_contraintes(state)}{_retour_humain(state)}"
     )
     plan = extract_text(get_cloud_llm().invoke(prompt).content).strip()
     return {"plan": plan, "trace": _trace(state, "planner (Gemini)")}
@@ -115,9 +145,9 @@ def task_splitter(state: ProjectState) -> dict:
     prompt = (
         "Découpe ce plan en 5 à 7 tâches, dans l'ordre d'exécution. effort_days est un entier. "
         f"Réponds uniquement avec un tableau JSON au format : {FORMAT_JSON}\n"
-        f"Plan :\n{state['plan']}{_retour_humain(state)}"
+        f"Plan :\n{state['plan']}{_contraintes(state)}{_retour_humain(state)}"
     )
-    tasks = _parse_tasks(extract_text(get_cloud_llm().invoke(prompt).content))
+    tasks = _parse_tasks(extract_text(get_cloud_llm().invoke(prompt).content), state.get("team", []))
     return {"tasks": tasks, "trace": _trace(state, "task_splitter (Gemini)", tasks)}
 
 
@@ -130,13 +160,18 @@ def human_review(state: ProjectState) -> dict:
 
 
 def timeline_export(state: ProjectState) -> dict:
-    """Calcule le planning puis exporte le JSON et le rapport Markdown."""
-    nom = state["project_name"]
-    timeline = mcp_server.compute_timeline(state["tasks"], state["start_date"])
+    """Calcule le planning puis génère les 5 fichiers avec les outils MCP."""
+    nom, deadline = state["project_name"], state.get("end_date", "")
+    planning = mcp_server.compute_timeline(state["tasks"], state["start_date"], deadline)
+    timeline, retard = planning["timeline"], planning["late_days"]
     return {
         "timeline": timeline,
+        "late_days": retard,
         "json_path": mcp_server.save_tasks_json(nom, timeline),
         "report_path": mcp_server.export_markdown_report(nom, state["plan"], timeline, state["mode_used"]),
+        "ics_path": mcp_server.export_calendar_ics(nom, timeline),
+        "csv_path": mcp_server.export_jira_csv(nom, timeline),
+        "email_path": mcp_server.export_email_draft(nom, state.get("team", []), timeline, deadline, retard),
         "trace": _trace(state, "timeline_export (outils MCP)"),
     }
 
@@ -172,9 +207,13 @@ if __name__ == "__main__":
     graphe = build_graph()
     config = {"configurable": {"thread_id": "test-public"}}
     etat = graphe.invoke({
-        "project_name": "Demo publique", "start_date": date.today().isoformat(), "is_confidential": False,
+        "project_name": "Demo publique", "is_confidential": False,
+        "start_date": date.today().isoformat(), "end_date": (date.today() + timedelta(days=27)).isoformat(),
+        "team": ["Frontend Dev", "Backend Dev", "QA Tester"],
         "brief": "Créer un site vitrine pour une association sportive en 4 semaines.",
     }, config)
     print("TRACE :", etat["trace"], "\n\nPLAN :\n" + etat["plan"], "\n\nTÂCHES :", *etat["tasks"], sep="\n")
     etat = graphe.invoke(Command(resume={"approved": True, "feedback": ""}), config)
     print("\nTRACE :", etat["trace"], "\nJSON :", etat["json_path"], "\nMD :", etat["report_path"])
+    print("ICS :", etat["ics_path"], "\nCSV :", etat["csv_path"], "\nEMAIL :", etat["email_path"])
+    print("RETARD :", etat["late_days"], "jour(s)")

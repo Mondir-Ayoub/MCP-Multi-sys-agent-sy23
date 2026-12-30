@@ -1,0 +1,5 @@
+Summary,Priority,Assignee,Effort Days,Start Date,Due Date
+Modélisation de la base de données et développement des APIs,High,Backend Dev,1,2026-12-30,2026-12-30
+Intégration du design responsive et des pages catalogue/recherche,High,Frontend Dev,1,2026-12-31,2026-12-31
+Développement du tunnel d'achat et du dashboard admin,High,Frontend Dev,1,2027-01-01,2027-01-01
+Audit des vulnérabilités OWASP Top 10 et sécurisation,High,cybersecurity,1,2027-01-02,2027-01-02

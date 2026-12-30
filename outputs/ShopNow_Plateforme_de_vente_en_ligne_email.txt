@@ -1,0 +1,21 @@
+Objet : Lancement du projet ShopNow – Plateforme de vente en ligne
+
+Bonjour à toutes et à tous,
+
+Le projet ShopNow – Plateforme de vente en ligne démarre. Voici la répartition des tâches.
+Période prévue : du 2026-12-30 au 2027-01-02.
+Deadline : 2027-01-02.
+
+Frontend Dev :
+- Intégration du design responsive et des pages catalogue/recherche (du 2026-12-31 au 2026-12-31)
+- Développement du tunnel d'achat et du dashboard admin (du 2027-01-01 au 2027-01-01)
+
+Backend Dev :
+- Modélisation de la base de données et développement des APIs (du 2026-12-30 au 2026-12-30)
+
+cybersecurity :
+- Audit des vulnérabilités OWASP Top 10 et sécurisation (du 2027-01-02 au 2027-01-02)
+
+Merci de signaler toute contrainte avant le démarrage.
+
+Cordialement,

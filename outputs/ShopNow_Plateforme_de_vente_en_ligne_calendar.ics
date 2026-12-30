@@ -1,0 +1,44 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Gestion de projet//FR
+BEGIN:VEVENT
+UID:3f324ddc-69a8-59b7-9578-c20bbecc83f1
+DTSTAMP:20261230T172507Z
+DTSTART;VALUE=DATE:20261230
+DTEND;VALUE=DATE:20261231
+SUMMARY:Modélisation de la base de données et développement des APIs (Ba
+ ckend Dev)
+DESCRIPTION:Projet : ShopNow – Plateforme de vente en ligne\nRôle assign
+ é : Backend Dev
+END:VEVENT
+BEGIN:VEVENT
+UID:b564ec67-9307-5d7d-97e6-9df4188d006a
+DTSTAMP:20261230T172507Z
+DTSTART;VALUE=DATE:20261231
+DTEND;VALUE=DATE:20270101
+SUMMARY:Intégration du design responsive et des pages catalogue/recherche 
+ (Frontend Dev)
+DESCRIPTION:Projet : ShopNow – Plateforme de vente en ligne\nRôle assign
+ é : Frontend Dev
+END:VEVENT
+BEGIN:VEVENT
+UID:d31658f1-19fb-59f0-99cf-5bd6e191d704
+DTSTAMP:20261230T172507Z
+DTSTART;VALUE=DATE:20270101
+DTEND;VALUE=DATE:20270102
+SUMMARY:Développement du tunnel d'achat et du dashboard admin (Frontend De
+ v)
+DESCRIPTION:Projet : ShopNow – Plateforme de vente en ligne\nRôle assign
+ é : Frontend Dev
+END:VEVENT
+BEGIN:VEVENT
+UID:8fb45c20-ac66-57be-84b9-ee538553262e
+DTSTAMP:20261230T172507Z
+DTSTART;VALUE=DATE:20270102
+DTEND;VALUE=DATE:20270103
+SUMMARY:Audit des vulnérabilités OWASP Top 10 et sécurisation (cybersecu
+ rity)
+DESCRIPTION:Projet : ShopNow – Plateforme de vente en ligne\nRôle assign
+ é : cybersecurity
+END:VEVENT
+END:VCALENDAR
