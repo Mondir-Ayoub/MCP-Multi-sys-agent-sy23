@@ -11,6 +11,7 @@ from langgraph.types import Command
 
 import mcp_server
 from graph import build_graph
+from mcp_client import list_mcp_tools
 
 ROLES = ["Frontend Dev", "Backend Dev", "Cloud Engineer", "Data/AI Engineer", "QA Tester", "DevOps"]
 # Une couleur fixe par rôle, puis deux pour les rôles ajoutés (palettes lisibles par les daltoniens)
@@ -119,6 +120,24 @@ def afficher_validation(etat: dict) -> None:
         elif reviser:
             agent = "confidential_agent" if etat["is_confidential"] else "task_splitter"
             executer(Command(resume={"approved": False, "feedback": avis}), ["human_review", agent])
+
+
+@st.cache_data(show_spinner="Connexion au serveur MCP...")
+def outils_mcp() -> list[dict]:
+    """Découvre les outils une seule fois (chaque connexion démarre un serveur)."""
+    return list_mcp_tools()
+
+
+def afficher_outils_mcp() -> None:
+    """Liste les outils découverts sur le serveur MCP."""
+    try:
+        outils = outils_mcp()
+    except Exception as e:  # l'interface reste utilisable pour consulter l'historique
+        st.warning(f"Serveur MCP indisponible ({type(e).__name__}).")
+        return
+    with st.expander(f"MCP Server : {len(outils)} outils connectés via stdio", icon="🔌"):
+        for outil in outils:
+            st.markdown(f"- `{outil['name']}` : {outil['description'].splitlines()[0]}")
 
 
 def onglet_plan(etat: dict, planning: dict) -> None:
@@ -245,6 +264,7 @@ def main() -> None:
 
     plan, taches, exports, historique = st.tabs(["Plan & Trace", "Tâches & Gantt", "Exports", "Historique"])
     with plan:
+        afficher_outils_mcp()
         if etat:
             onglet_plan(etat, planning)
         else:

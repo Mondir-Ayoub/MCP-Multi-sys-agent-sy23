@@ -9,11 +9,13 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-import mcp_server
+import mcp_client
 from llm_router import get_cloud_llm, get_local_llm
 
 FORMAT_JSON = '[{"title": "...", "effort_days": 2, "priority": "haute|moyenne|basse", "assignee": "..."}]'
 SANS_ROLE = "À assigner"
+OUTILS_EXPORT = {"compute_timeline", "save_tasks_json", "export_markdown_report",
+                 "export_calendar_ics", "export_jira_csv", "export_email_draft"}
 TACHES_DEFAUT = [
     {"title": "Cadrage du projet", "effort_days": 2, "priority": "haute", "assignee": SANS_ROLE},
     {"title": "Réalisation", "effort_days": 5, "priority": "haute", "assignee": SANS_ROLE},
@@ -105,14 +107,24 @@ def _trace(state: ProjectState, message: str, tasks: list[dict] | None = None) -
     return state.get("trace", []) + [message]
 
 
+def _appel_mcp(trace: list[str], outil: str, **arguments) -> str | dict | list:
+    """Appelle un outil du serveur MCP (stdio) et note l'appel dans la trace."""
+    trace.append(f'MCP stdio -> call_tool("{outil}")')
+    return mcp_client.call_mcp_tool(outil, arguments)
+
+
 def orchestrator(state: ProjectState) -> dict:
     """Choisit la branche locale ou cloud, sans appel LLM."""
     if not state["is_confidential"]:
         return {"mode_used": "Cloud (Gemini)", "trace": _trace(state, "orchestrator -> routage Cloud")}
-    brief = state["brief"]
+    brief, trace = state["brief"], _trace(state, "orchestrator -> routage Local")
     if state.get("note_filename"):
-        brief += "\n\nNote confidentielle :\n" + mcp_server.read_confidential_note(state["note_filename"])
-    return {"brief": brief, "mode_used": "Local (Mistral 7B)", "trace": _trace(state, "orchestrator -> routage Local")}
+        try:
+            note = _appel_mcp(trace, "read_confidential_note", filename=state["note_filename"])
+        except RuntimeError as e:  # le serveur ne transmet pas le détail de l'erreur
+            raise RuntimeError(f"Note privée introuvable ou illisible : {state['note_filename']}") from e
+        brief += f"\n\nNote confidentielle :\n{note}"
+    return {"brief": brief, "mode_used": "Local (Mistral 7B)", "trace": trace}
 
 
 def confidential_agent(state: ProjectState) -> dict:
@@ -160,19 +172,28 @@ def human_review(state: ProjectState) -> dict:
 
 
 def timeline_export(state: ProjectState) -> dict:
-    """Calcule le planning puis génère les 5 fichiers avec les outils MCP."""
+    """Découvre les outils MCP, calcule le planning, puis génère les 5 fichiers."""
     nom, deadline = state["project_name"], state.get("end_date", "")
-    planning = mcp_server.compute_timeline(state["tasks"], state["start_date"], deadline)
+    decouverts = [outil["name"] for outil in mcp_client.list_mcp_tools()]
+    manquants = OUTILS_EXPORT - set(decouverts)
+    if manquants:
+        raise RuntimeError(f"Outils MCP manquants : {', '.join(sorted(manquants))}")
+    trace = _trace(state, f"timeline_export -> {len(decouverts)} outils MCP découverts : {', '.join(decouverts)}")
+
+    planning = _appel_mcp(trace, "compute_timeline", tasks=state["tasks"],
+                          start_date=state["start_date"], deadline=deadline)
     timeline, retard = planning["timeline"], planning["late_days"]
+    projet = {"project_name": nom, "timeline": timeline}
     return {
         "timeline": timeline,
         "late_days": retard,
-        "json_path": mcp_server.save_tasks_json(nom, timeline),
-        "report_path": mcp_server.export_markdown_report(nom, state["plan"], timeline, state["mode_used"]),
-        "ics_path": mcp_server.export_calendar_ics(nom, timeline),
-        "csv_path": mcp_server.export_jira_csv(nom, timeline),
-        "email_path": mcp_server.export_email_draft(nom, state.get("team", []), timeline, deadline, retard),
-        "trace": _trace(state, "timeline_export (outils MCP)"),
+        "json_path": _appel_mcp(trace, "save_tasks_json", project_name=nom, tasks=timeline),
+        "report_path": _appel_mcp(trace, "export_markdown_report", **projet, plan=state["plan"], mode=state["mode_used"]),
+        "ics_path": _appel_mcp(trace, "export_calendar_ics", **projet),
+        "csv_path": _appel_mcp(trace, "export_jira_csv", **projet),
+        "email_path": _appel_mcp(trace, "export_email_draft", **projet, team=state.get("team", []),
+                                 deadline=deadline, late_days=retard),
+        "trace": trace,
     }
 
 
