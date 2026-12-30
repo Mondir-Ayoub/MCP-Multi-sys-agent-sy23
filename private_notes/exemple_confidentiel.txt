@@ -1,0 +1,5 @@
+NOTE CONFIDENTIELLE - Projet Portail RH (exemple fictif)
+Budget maximum : 45 000 EUR HT, à ne pas communiquer au prestataire.
+Contrainte client : les données des salariés doivent rester sur les serveurs internes.
+Délai non négociable : mise en production avant le 31 mars 2027 (audit interne).
+Point sensible : le responsable technique est absent tout le mois de février.
