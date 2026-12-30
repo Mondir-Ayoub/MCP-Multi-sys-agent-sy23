@@ -1,0 +1,180 @@
+"""Graphe LangGraph : agents de gestion de projet avec validation humaine."""
+
+import json
+import re
+from datetime import date
+from typing import TypedDict
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+
+import mcp_server
+from llm_router import get_cloud_llm, get_local_llm
+
+FORMAT_JSON = '[{"title": "...", "effort_days": 2, "priority": "haute|moyenne|basse"}]'
+TACHES_DEFAUT = [
+    {"title": "Cadrage du projet", "effort_days": 2, "priority": "haute"},
+    {"title": "Réalisation", "effort_days": 5, "priority": "haute"},
+    {"title": "Tests et livraison", "effort_days": 2, "priority": "moyenne"},
+]
+
+
+class ProjectState(TypedDict):
+    """État partagé entre tous les nœuds du graphe."""
+    project_name: str
+    brief: str
+    start_date: str
+    is_confidential: bool
+    note_filename: str
+    plan: str
+    tasks: list[dict]
+    timeline: list[dict]
+    human_feedback: str
+    approved: bool
+    mode_used: str
+    trace: list[str]
+    json_path: str
+    report_path: str
+
+
+def extract_text(content: str | list) -> str:
+    """Retourne le texte d'une réponse LLM (str Ollama ou liste de blocs Gemini)."""
+    if isinstance(content, str):
+        return content
+    return "".join(b if isinstance(b, str) else b.get("text", "") for b in content)
+
+
+def _parse_tasks(text: str) -> list[dict]:
+    """Extrait le tableau JSON de tâches, ou retourne les tâches par défaut."""
+    debut = re.search(r"\[\s*\{", text)
+    try:
+        brutes, _ = json.JSONDecoder().raw_decode(text[debut.start():])
+        taches = []
+        for t in brutes:
+            jours = re.search(r"\d+", str(t.get("effort_days", 1)))
+            effort = max(1, int(jours.group())) if jours else 1
+            taches.append({"title": str(t["title"]), "effort_days": effort, "priority": str(t.get("priority", "moyenne"))})
+        return taches
+    except (AttributeError, KeyError, ValueError):  # JSON absent ou malformé
+        return [dict(t) for t in TACHES_DEFAUT]
+
+
+def _retour_humain(state: ProjectState) -> str:
+    """Texte à ajouter au prompt si l'humain a demandé une révision."""
+    if not state.get("human_feedback"):
+        return ""
+    precedentes = json.dumps(state.get("tasks", []), ensure_ascii=False)
+    return f"\nTâches précédentes : {precedentes}\nRévision demandée : {state['human_feedback']}"
+
+
+def _trace(state: ProjectState, message: str, tasks: list[dict] | None = None) -> list[str]:
+    """Ajoute une ligne à la trace et signale l'usage des tâches par défaut."""
+    if tasks == TACHES_DEFAUT:
+        message += " : JSON illisible, tâches par défaut"
+    return state.get("trace", []) + [message]
+
+
+def orchestrator(state: ProjectState) -> dict:
+    """Choisit la branche locale ou cloud, sans appel LLM."""
+    if not state["is_confidential"]:
+        return {"mode_used": "Cloud (Gemini)", "trace": _trace(state, "orchestrator -> routage Cloud")}
+    brief = state["brief"]
+    if state.get("note_filename"):
+        brief += "\n\nNote confidentielle :\n" + mcp_server.read_confidential_note(state["note_filename"])
+    return {"brief": brief, "mode_used": "Local (Mistral 7B)", "trace": _trace(state, "orchestrator -> routage Local")}
+
+
+def confidential_agent(state: ProjectState) -> dict:
+    """Branche privée : plan et tâches en un seul appel au LLM local."""
+    prompt = (
+        f"Tu es chef de projet. Réponds en français.\nBrief : {state['brief']}{_retour_humain(state)}\n\n"
+        "Écris d'abord un plan de 3 à 5 puces courtes, puis une ligne ###JSON###, "
+        f"puis uniquement un tableau JSON valide de 3 à 5 tâches au format : {FORMAT_JSON}"
+    )
+    texte = extract_text(get_local_llm().invoke(prompt).content)
+    plan = re.split(r"#+\s*JSON|```|\[\s*\{", texte)[0].strip()
+    tasks = _parse_tasks(texte)
+    return {"plan": plan or "Plan non fourni par le modèle.", "tasks": tasks,
+            "trace": _trace(state, "confidential_agent (Mistral local)", tasks)}
+
+
+def planner(state: ProjectState) -> dict:
+    """Branche publique : génère le plan avec Gemini."""
+    prompt = (
+        "Tu es chef de projet. Rédige en français un plan concis en Markdown "
+        "(sections : Objectifs, Phases, Risques), sans introduction.\n"
+        f"Brief : {state['brief']}{_retour_humain(state)}"
+    )
+    plan = extract_text(get_cloud_llm().invoke(prompt).content).strip()
+    return {"plan": plan, "trace": _trace(state, "planner (Gemini)")}
+
+
+def task_splitter(state: ProjectState) -> dict:
+    """Branche publique : découpe le plan en tâches avec Gemini."""
+    prompt = (
+        "Découpe ce plan en 5 à 7 tâches, dans l'ordre d'exécution. effort_days est un entier. "
+        f"Réponds uniquement avec un tableau JSON au format : {FORMAT_JSON}\n"
+        f"Plan :\n{state['plan']}{_retour_humain(state)}"
+    )
+    tasks = _parse_tasks(extract_text(get_cloud_llm().invoke(prompt).content))
+    return {"tasks": tasks, "trace": _trace(state, "task_splitter (Gemini)", tasks)}
+
+
+def human_review(state: ProjectState) -> dict:
+    """Met le graphe en pause jusqu'à la décision humaine."""
+    decision = interrupt({"plan": state["plan"], "tasks": state["tasks"]})
+    approuve = decision["approved"]
+    return {"approved": approuve, "human_feedback": decision.get("feedback", ""),
+            "trace": _trace(state, f"human_review -> {'approuvé' if approuve else 'révision'}")}
+
+
+def timeline_export(state: ProjectState) -> dict:
+    """Calcule le planning puis exporte le JSON et le rapport Markdown."""
+    nom = state["project_name"]
+    timeline = mcp_server.compute_timeline(state["tasks"], state["start_date"])
+    return {
+        "timeline": timeline,
+        "json_path": mcp_server.save_tasks_json(nom, timeline),
+        "report_path": mcp_server.export_markdown_report(nom, state["plan"], timeline, state["mode_used"]),
+        "trace": _trace(state, "timeline_export (outils MCP)"),
+    }
+
+
+def route_mode(state: ProjectState) -> str:
+    """Après l'orchestrateur : branche privée ou publique."""
+    return "confidential_agent" if state["is_confidential"] else "planner"
+
+
+def route_review(state: ProjectState) -> str:
+    """Après la validation : export, ou retour vers l'agent de la même branche."""
+    if state["approved"]:
+        return "timeline_export"
+    return "confidential_agent" if state["is_confidential"] else "task_splitter"
+
+
+def build_graph():
+    """Assemble et compile le graphe avec une mémoire (requise par interrupt)."""
+    g = StateGraph(ProjectState)
+    for noeud in (orchestrator, confidential_agent, planner, task_splitter, human_review, timeline_export):
+        g.add_node(noeud.__name__, noeud)
+    g.add_edge(START, "orchestrator")
+    g.add_conditional_edges("orchestrator", route_mode, ["confidential_agent", "planner"])
+    g.add_edge("planner", "task_splitter")
+    g.add_edge("task_splitter", "human_review")
+    g.add_edge("confidential_agent", "human_review")
+    g.add_conditional_edges("human_review", route_review, ["timeline_export", "confidential_agent", "task_splitter"])
+    g.add_edge("timeline_export", END)
+    return g.compile(checkpointer=MemorySaver())
+
+
+if __name__ == "__main__":
+    graphe = build_graph()
+    config = {"configurable": {"thread_id": "test-public"}}
+    etat = graphe.invoke({
+        "project_name": "Demo publique", "start_date": date.today().isoformat(), "is_confidential": False,
+        "brief": "Créer un site vitrine pour une association sportive en 4 semaines.",
+    }, config)
+    print("TRACE :", etat["trace"], "\n\nPLAN :\n" + etat["plan"], "\n\nTÂCHES :", *etat["tasks"], sep="\n")
+    etat = graphe.invoke(Command(resume={"approved": True, "feedback": ""}), config)
+    print("\nTRACE :", etat["trace"], "\nJSON :", etat["json_path"], "\nMD :", etat["report_path"])
